@@ -1,3 +1,4 @@
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -49,8 +50,11 @@ import {
 } from './constants.js';
 import {
   adoptExternalSessionFromHook,
+  cleanupStaleExternalAgents,
+  clearDismissedFiles,
   dismissedJsonlFiles,
   ensureProjectScan,
+  forceAdoptActiveSessions,
   isTrackedProjectDir,
   reassignAgentToFile,
   scanForTeammateFiles,
@@ -59,9 +63,12 @@ import {
   setTeamProvider,
   startExternalSessionScanning,
   startStaleExternalAgentCheck,
+  startStaleExternalCleanup,
 } from './fileWatcher.js';
 import type { LayoutWatcher } from './layoutPersistence.js';
 import { readLayoutFromFile, watchLayoutFile, writeLayoutToFile } from './layoutPersistence.js';
+import { listRecentSessions } from './sessionPicker.js';
+import { loadSubagentCatalog, type SubagentCatalogEntry } from './subagentCatalog.js';
 import { setHookProvider } from './transcriptParser.js';
 import type { AgentState } from './types.js';
 
@@ -86,6 +93,11 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   // External session detection (VS Code extension panel, etc.)
   externalScanTimer: ReturnType<typeof setInterval> | null = null;
   staleCheckTimer: ReturnType<typeof setInterval> | null = null;
+  /** Carl's fork: always-on stale-external cleaner (runs in hook mode too). */
+  staleCleanupTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Subagent catalog loaded from ~/.claude/agents-catalog/agents.json
+  subagentCatalog: SubagentCatalogEntry[] = [];
 
   // Global session scanning (opt-in "Watch All Sessions" toggle)
   watchAllSessions = { current: false };
@@ -108,7 +120,55 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   private hookEventHandler: HookEventHandler | null = null;
 
   constructor(private readonly context: vscode.ExtensionContext) {
+    // Load watchAllSessions from globalState BEFORE initHooks (which references it).
+    const watchAllSessions = this.context.globalState.get<boolean>(
+      GLOBAL_KEY_WATCH_ALL_SESSIONS,
+      false,
+    );
+    this.watchAllSessions.current = watchAllSessions;
+
+    // Load subagent catalog once at activation (regenerated externally by Carl's
+    // build-catalog.py LaunchAgent on any change to ~/.claude/agents/).
+    this.subagentCatalog = loadSubagentCatalog();
+    console.log(`[Pixel Agents] Loaded subagent catalog: ${this.subagentCatalog.length} agents`);
+
     this.initHooks();
+
+    // Adopt any pre-existing active sessions at activation time so they appear
+    // even before the user focuses the panel. The webview will pick them up
+    // via sendExistingAgents() once it becomes ready.
+    if (this.watchAllSessions.current) {
+      const count = forceAdoptActiveSessions(
+        this.knownJsonlFiles,
+        this.nextAgentId,
+        this.agents,
+        this.fileWatchers,
+        this.pollingTimers,
+        this.waitingTimers,
+        this.permissionTimers,
+        this.webview,
+        this.persistAgents,
+      );
+      console.log(`[Pixel Agents] Activation force-adopt: ${count} pre-existing sessions adopted`);
+    }
+
+    // Carl's fork: one-shot stale-external eviction at activation so persisted
+    // agents whose JSONLs went idle hours ago (missed SessionEnd) don't survive
+    // as zombie mascots. The periodic interval starts in resolveWebviewView.
+    const evicted = cleanupStaleExternalAgents(
+      this.agents,
+      this.knownJsonlFiles,
+      this.fileWatchers,
+      this.pollingTimers,
+      this.waitingTimers,
+      this.permissionTimers,
+      this.jsonlPollTimers,
+      this.webview,
+      this.persistAgents,
+    );
+    if (evicted > 0) {
+      console.log(`[Pixel Agents] Activation cleanup: evicted ${evicted} stale external agents`);
+    }
   }
 
   private get extensionUri(): vscode.Uri {
@@ -122,6 +182,126 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   private persistAgents = (): void => {
     persistAgents(this.agents, this.context);
   };
+
+  /**
+   * Dispatch a trigger to an EXTERNAL session by running `claude --resume <id> -p <trigger>`
+   * in a background child process. Output (stdout + stderr) is logged to
+   * ~/.pixel-agents/dispatch-{agentId}-{timestamp}.log for post-mortem. The append-only
+   * JSONL gets the new user message + assistant response; the existing file watcher
+   * picks this up and animates the external character.
+   *
+   * Caveats:
+   *  - If the original Claude process is still actively writing to the same JSONL
+   *    (i.e. the iTerm session is mid-response), this will create overlapping records.
+   *    For idle sessions it's clean.
+   *  - The `claude` binary must be on the spawned process's PATH. We inherit env from
+   *    the extension host, which Cursor inherits from the parent shell — usually fine.
+   */
+  private dispatchExternalSession(
+    agentId: number,
+    sessionId: string,
+    trigger: string,
+    projectDir: string,
+  ): void {
+    const logDir = path.join(os.homedir(), '.pixel-agents');
+    try {
+      fs.mkdirSync(logDir, { recursive: true });
+    } catch {
+      /* ignore */
+    }
+    const logPath = path.join(logDir, `dispatch-${agentId}-${Date.now()}.log`);
+    const stdoutFd = fs.openSync(logPath, 'a');
+    const stderrFd = fs.openSync(logPath, 'a');
+
+    // Project dir for cwd — the JSONL lives at `~/.claude/projects/{slug}/`, so we
+    // pass the slug-derived workspace path as cwd (best-effort; falls back to homedir).
+    const slug = path.basename(projectDir).replace(/^-+/, '');
+    const guessedCwd = '/' + slug.replace(/-/g, '/');
+    const cwd = fs.existsSync(guessedCwd) ? guessedCwd : os.homedir();
+
+    // Cursor's extension host may not have ~/.local/bin in PATH (.zshrc isn't sourced
+    // for GUI-launched apps). Try a few likely locations before falling back to PATH.
+    const candidates = [
+      path.join(os.homedir(), '.local', 'bin', 'claude'),
+      '/opt/homebrew/bin/claude',
+      '/usr/local/bin/claude',
+    ];
+    let claudeBin = 'claude';
+    for (const c of candidates) {
+      try {
+        fs.accessSync(c, fs.constants.X_OK);
+        claudeBin = c;
+        break;
+      } catch {
+        /* try next */
+      }
+    }
+
+    let proc;
+    try {
+      proc = spawn(claudeBin, ['--resume', sessionId, '-p', trigger], {
+        cwd,
+        stdio: ['ignore', stdoutFd, stderrFd],
+        detached: false,
+        env: process.env,
+      });
+    } catch (err) {
+      fs.closeSync(stdoutFd);
+      fs.closeSync(stderrFd);
+      this.webview?.postMessage({
+        type: 'dispatchResult',
+        id: agentId,
+        ok: false,
+        reason: `spawn failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+
+    console.log(
+      `[Pixel Agents] dispatchToAgent (external): ${claudeBin} --resume ${sessionId} -p "${trigger}" (pid=${proc.pid}, cwd=${cwd}, log=${logPath})`,
+    );
+
+    // Optimistic ack — character will animate via JSONL watcher as content lands.
+    this.webview?.postMessage({
+      type: 'dispatchResult',
+      id: agentId,
+      ok: true,
+      trigger: `${trigger} (background resume — log: ${path.basename(logPath)})`,
+    });
+
+    proc.on('exit', (code, signal) => {
+      try {
+        fs.closeSync(stdoutFd);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.closeSync(stderrFd);
+      } catch {
+        /* ignore */
+      }
+      console.log(
+        `[Pixel Agents] dispatchToAgent (external) exited: code=${code} signal=${signal}`,
+      );
+      if (code !== 0) {
+        this.webview?.postMessage({
+          type: 'dispatchResult',
+          id: agentId,
+          ok: false,
+          reason: `claude exited with code ${code}. See log: ${path.basename(logPath)}`,
+        });
+      }
+    });
+    proc.on('error', (err) => {
+      console.error(`[Pixel Agents] dispatchToAgent (external) error:`, err);
+      this.webview?.postMessage({
+        type: 'dispatchResult',
+        id: agentId,
+        ok: false,
+        reason: `claude spawn error: ${err.message}`,
+      });
+    });
+  }
 
   private initHooks(): void {
     this.hookEventHandler = new HookEventHandler(
@@ -335,6 +515,30 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
       if (message.type === 'openClaude') {
+        // Resume mode: if resumeSessionId provided, kick out any existing agent already
+        // bound to this session (typically an external char from forceAdoptActiveSessions)
+        // so we don't end up with two characters pointing at the same JSONL.
+        const resumeSessionId = message.resumeSessionId as string | undefined;
+        if (resumeSessionId) {
+          for (const [id, agent] of [...this.agents]) {
+            if (agent.sessionId === resumeSessionId) {
+              console.log(
+                `[Pixel Agents] Resume: removing existing agent ${id} bound to session ${resumeSessionId}`,
+              );
+              removeAgent(
+                id,
+                this.agents,
+                this.fileWatchers,
+                this.pollingTimers,
+                this.waitingTimers,
+                this.permissionTimers,
+                this.jsonlPollTimers,
+                this.persistAgents,
+              );
+              this.webview?.postMessage({ type: 'agentClosed', id });
+            }
+          }
+        }
         const prevAgentIds = new Set(this.agents.keys());
         await launchNewTerminal(
           this.nextAgentId,
@@ -352,12 +556,80 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           this.persistAgents,
           message.folderPath as string | undefined,
           message.bypassPermissions as boolean | undefined,
+          message.initialPrompt as string | undefined,
+          resumeSessionId,
+          message.resumeProjectDir as string | undefined,
         );
         // Register newly created agent(s) with hook handler
         for (const [id, agent] of this.agents) {
           if (!prevAgentIds.has(id)) {
             this.registerAgentHook(agent);
           }
+        }
+      } else if (message.type === 'refreshSessionList') {
+        try {
+          const sessions = listRecentSessions(50);
+          this.webview?.postMessage({ type: 'sessionList', sessions });
+        } catch (err) {
+          console.warn('[Pixel Agents] refreshSessionList failed:', err);
+        }
+      } else if (message.type === 'dispatchToAgent') {
+        const targetId = message.id as number;
+        const trigger = (message.trigger as string | undefined) || '';
+        const agent = this.agents.get(targetId);
+        if (!agent) {
+          this.webview?.postMessage({
+            type: 'dispatchResult',
+            id: targetId,
+            ok: false,
+            reason: 'Agent not found.',
+          });
+        } else if (!trigger) {
+          this.webview?.postMessage({
+            type: 'dispatchResult',
+            id: targetId,
+            ok: false,
+            reason: 'Empty trigger.',
+          });
+        } else if (agent.terminalRef) {
+          // Internal session — type the trigger into the existing terminal.
+          // Claude Code uses Ink/raw-stdin which interprets \r (carriage return) as
+          // Enter, NOT \n. VS Code's sendText(text, true) appends os.EOL (\n on macOS),
+          // which lands the text in the input box but never submits. We disable the
+          // auto-EOL and append \r manually so Claude's TUI actually processes Enter.
+          try {
+            agent.terminalRef.show();
+            agent.terminalRef.sendText(trigger + '\r', false);
+            console.log(
+              `[Pixel Agents] dispatchToAgent (internal): sent "${trigger}\\r" to agent ${targetId} (${agent.terminalRef.name})`,
+            );
+            this.webview?.postMessage({
+              type: 'dispatchResult',
+              id: targetId,
+              ok: true,
+              trigger,
+            });
+          } catch (err) {
+            this.webview?.postMessage({
+              type: 'dispatchResult',
+              id: targetId,
+              ok: false,
+              reason: `sendText failed: ${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+        } else if (agent.sessionId) {
+          // External session — resume non-interactively via `claude --resume <id> -p`.
+          // Appends the new user message + response to the existing JSONL; the file
+          // watcher will pick up the new lines and animate the existing character.
+          // Output is logged to ~/.pixel-agents/dispatch-<agentId>.log for debugging.
+          this.dispatchExternalSession(agent.id, agent.sessionId, trigger, agent.projectDir);
+        } else {
+          this.webview?.postMessage({
+            type: 'dispatchResult',
+            id: targetId,
+            ok: false,
+            reason: 'Agent has no sessionId — cannot resume.',
+          });
         }
       } else if (message.type === 'focusAgent') {
         const agent = this.agents.get(message.id);
@@ -378,8 +650,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           if (agent.terminalRef) {
             agent.terminalRef.dispose();
           } else {
-            // External agent — remove from tracking and dismiss the file
-            // so the external scanner doesn't re-adopt it
+            // External agent — remove from tracking and permanently dismiss the
+            // file so neither external nor global scanner re-adopts it.
+            clearDismissedFiles.add(agent.jsonlFile);
             dismissedJsonlFiles.set(agent.jsonlFile, Date.now());
             removeAgent(
               message.id,
@@ -431,6 +704,22 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
             dismissedJsonlFiles.delete(file);
           }
           this.globalDismissedFiles.clear();
+          // Immediately adopt any pre-existing active sessions. The periodic scanner
+          // would skip them (seededMtimes guard) — this one-shot sweep bypasses that.
+          const count = forceAdoptActiveSessions(
+            this.knownJsonlFiles,
+            this.nextAgentId,
+            this.agents,
+            this.fileWatchers,
+            this.pollingTimers,
+            this.waitingTimers,
+            this.permissionTimers,
+            this.webview,
+            this.persistAgents,
+          );
+          console.log(
+            `[Pixel Agents] Watch All Sessions enabled — adopted ${count} pre-existing sessions`,
+          );
         } else {
           // Remove all external agents not from the current workspace folders
           const workspaceDirs = new Set<string>();
@@ -485,6 +774,24 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         for (const agent of this.agents.values()) {
           this.registerAgentHook(agent);
         }
+        // Carl's fork: evict any restored external agents whose JSONL went stale
+        // while Cursor was closed. Runs once per webview ready.
+        const evictedAtRestore = cleanupStaleExternalAgents(
+          this.agents,
+          this.knownJsonlFiles,
+          this.fileWatchers,
+          this.pollingTimers,
+          this.waitingTimers,
+          this.permissionTimers,
+          this.jsonlPollTimers,
+          this.webview,
+          this.persistAgents,
+        );
+        if (evictedAtRestore > 0) {
+          console.log(
+            `[Pixel Agents] Post-restore cleanup: evicted ${evictedAtRestore} stale external agents`,
+          );
+        }
         // Send persisted settings to webview
         const soundEnabled = this.context.globalState.get<boolean>(GLOBAL_KEY_SOUND_ENABLED, true);
         const lastSeenVersion = this.context.globalState.get<string>(
@@ -519,6 +826,21 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           hooksInfoShown,
           externalAssetDirectories: config.externalAssetDirectories,
         });
+
+        // Push subagent catalog so the picker UI has data to render
+        this.webview?.postMessage({
+          type: 'subagentCatalog',
+          agents: this.subagentCatalog,
+        });
+
+        // Push recent session list for the "Resume…" picker
+        try {
+          const sessions = listRecentSessions(50);
+          this.webview?.postMessage({ type: 'sessionList', sessions });
+          console.log(`[Pixel Agents] Pushed sessionList: ${sessions.length} recent sessions`);
+        } catch (err) {
+          console.warn('[Pixel Agents] listRecentSessions failed:', err);
+        }
 
         // Send workspace folders to webview (only when multi-root)
         const wsFolders = vscode.workspace.workspaceFolders;
@@ -612,6 +934,42 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
             this.persistAgents,
             this.hooksEnabled,
           );
+        }
+        // Carl's fork: always-on stale cleanup (runs in hook mode too, where the
+        // upstream stale check is suppressed).
+        if (!this.staleCleanupTimer) {
+          this.staleCleanupTimer = startStaleExternalCleanup(
+            this.agents,
+            this.knownJsonlFiles,
+            this.fileWatchers,
+            this.pollingTimers,
+            this.waitingTimers,
+            this.permissionTimers,
+            this.jsonlPollTimers,
+            this.webview,
+            this.persistAgents,
+          );
+        }
+
+        // If Watch All Sessions is on at boot, immediately adopt any pre-existing
+        // active sessions. The periodic scanner won't see them (seededMtimes guard).
+        if (this.watchAllSessions.current) {
+          const count = forceAdoptActiveSessions(
+            this.knownJsonlFiles,
+            this.nextAgentId,
+            this.agents,
+            this.fileWatchers,
+            this.pollingTimers,
+            this.waitingTimers,
+            this.permissionTimers,
+            this.webview,
+            this.persistAgents,
+          );
+          if (count > 0) {
+            console.log(
+              `[Pixel Agents] Watch All Sessions on boot — adopted ${count} pre-existing sessions`,
+            );
+          }
         }
 
         // Load furniture assets BEFORE sending layout
@@ -813,7 +1171,11 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           if (agent.isTeamLead) {
             this.removeTeammates(id);
           }
-          // Dismiss JSONL so external scanner doesn't re-adopt it
+          // Permanently dismiss JSONL so the global session scanner doesn't
+          // re-adopt it as an external character ~3 s later. dismissedJsonlFiles
+          // has a 3-min cooldown which is too short — the user closed the
+          // terminal because they're done with it.
+          clearDismissedFiles.add(agent.jsonlFile);
           dismissedJsonlFiles.set(agent.jsonlFile, Date.now());
           this.unregisterAgentHook(agent);
           removeAgent(
@@ -957,6 +1319,10 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     if (this.staleCheckTimer) {
       clearInterval(this.staleCheckTimer);
       this.staleCheckTimer = null;
+    }
+    if (this.staleCleanupTimer) {
+      clearInterval(this.staleCleanupTimer);
+      this.staleCleanupTimer = null;
     }
   }
 }

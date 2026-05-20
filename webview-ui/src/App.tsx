@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { toMajorMinor } from './changelogData.js';
+import { AgentPicker } from './components/AgentPicker.js';
 import { BottomToolbar } from './components/BottomToolbar.js';
 import { ChangelogModal } from './components/ChangelogModal.js';
 import { DebugView } from './components/DebugView.js';
 import { EditActionBar } from './components/EditActionBar.js';
 import { MigrationNotice } from './components/MigrationNotice.js';
+import { SessionPicker } from './components/SessionPicker.js';
 import { SettingsModal } from './components/SettingsModal.js';
 import { Tooltip } from './components/Tooltip.js';
 import { Modal } from './components/ui/Modal.js';
@@ -71,7 +73,18 @@ function App() {
     hooksEnabled,
     setHooksEnabled,
     hooksInfoShown,
+    subagentCatalog,
+    externalAgents,
+    dispatchToast,
+    clearDispatchToast,
+    recentSessions,
   } = useExtensionMessages(getOfficeState, editor.setLastSavedLayout, isEditDirty);
+
+  // Agent dispatcher picker state — either spawn-new or dispatch-to-existing
+  const [agentPickerMode, setAgentPickerMode] = useState<
+    { mode: 'spawn' } | { mode: 'dispatch'; targetId: number; sessionName?: string } | null
+  >(null);
+  const [isResumeOpen, setIsResumeOpen] = useState(false);
 
   // Show migration notice once layout reset is detected
   const [migrationNoticeDismissed, setMigrationNoticeDismissed] = useState(false);
@@ -248,6 +261,10 @@ function App() {
             panRef={editor.panRef}
             onCloseAgent={handleCloseAgent}
             alwaysShowOverlay={alwaysShowOverlay}
+            onRunAgent={(id, sessionName) =>
+              setAgentPickerMode({ mode: 'dispatch', targetId: id, sessionName })
+            }
+            externalAgents={externalAgents}
           />
         </>
       ) : (
@@ -322,11 +339,79 @@ function App() {
       <BottomToolbar
         isEditMode={editor.isEditMode}
         onOpenClaude={editor.handleOpenClaude}
+        onOpenRunAgent={() => setAgentPickerMode({ mode: 'spawn' })}
+        runAgentDisabled={subagentCatalog.length === 0}
+        onOpenResume={() => {
+          // Refresh the session list lazily so it's fresh when the user opens the picker
+          vscode.postMessage({ type: 'refreshSessionList' });
+          setIsResumeOpen(true);
+        }}
+        resumeDisabled={false}
         onToggleEditMode={editor.handleToggleEditMode}
         isSettingsOpen={isSettingsOpen}
         onToggleSettings={() => setIsSettingsOpen((v) => !v)}
         workspaceFolders={workspaceFolders}
       />
+
+      {isResumeOpen && (
+        <SessionPicker
+          sessions={recentSessions}
+          onClose={() => setIsResumeOpen(false)}
+          onRefresh={() => vscode.postMessage({ type: 'refreshSessionList' })}
+          onPick={(s) => {
+            vscode.postMessage({
+              type: 'openClaude',
+              resumeSessionId: s.sessionId,
+              resumeProjectDir: s.projectDir,
+            });
+            setIsResumeOpen(false);
+          }}
+        />
+      )}
+
+      {agentPickerMode && (
+        <AgentPicker
+          agents={subagentCatalog}
+          title={
+            agentPickerMode.mode === 'spawn'
+              ? 'Spawn agent character'
+              : `Dispatch to ${agentPickerMode.sessionName || `agent #${agentPickerMode.targetId}`}`
+          }
+          subtitle={
+            agentPickerMode.mode === 'spawn'
+              ? 'Opens a new Claude Code terminal and fires the trigger phrase as the first prompt.'
+              : 'Sends the trigger phrase to the existing terminal. Only works for sessions Pixel Agents spawned (not external).'
+          }
+          onClose={() => setAgentPickerMode(null)}
+          onPick={(entry) => {
+            if (agentPickerMode.mode === 'spawn') {
+              vscode.postMessage({ type: 'openClaude', initialPrompt: entry.trigger });
+            } else {
+              vscode.postMessage({
+                type: 'dispatchToAgent',
+                id: agentPickerMode.targetId,
+                trigger: entry.trigger,
+              });
+            }
+            setAgentPickerMode(null);
+          }}
+        />
+      )}
+
+      {dispatchToast && (
+        <div
+          onClick={clearDispatchToast}
+          className={`fixed bottom-20 left-1/2 -translate-x-1/2 px-6 py-3 border-2 text-sm cursor-pointer ${
+            dispatchToast.ok
+              ? 'bg-bg-dark border-status-success text-status-success'
+              : 'bg-bg-dark border-danger text-danger'
+          }`}
+          style={{ zIndex: 200 }}
+          title="Click to dismiss"
+        >
+          {dispatchToast.text}
+        </div>
+      )}
 
       <VersionIndicator
         currentVersion={extensionVersion}

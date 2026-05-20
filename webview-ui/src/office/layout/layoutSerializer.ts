@@ -202,14 +202,17 @@ export function layoutToSeats(furniture: PlacedFurniture[]): Map<string, Seat> {
         // 2) Adjacent desk direction
         // 3) Default forward (DOWN)
         let facingDir: Direction = Direction.DOWN;
+        let hasAdjacentDesk = false;
         if (entry.orientation) {
           facingDir = orientationToFacing(entry.orientation);
-        } else {
-          for (const d of dirs) {
-            if (deskTiles.has(`${tileCol + d.dc},${tileRow + d.dr}`)) {
-              facingDir = d.facing;
-              break;
-            }
+        }
+        // Check for adjacent desk regardless of orientation — this drives the
+        // lounge classification even when orientation set the facing direction.
+        for (const d of dirs) {
+          if (deskTiles.has(`${tileCol + d.dc},${tileRow + d.dr}`)) {
+            hasAdjacentDesk = true;
+            if (!entry.orientation) facingDir = d.facing;
+            break;
           }
         }
 
@@ -221,6 +224,7 @@ export function layoutToSeats(furniture: PlacedFurniture[]): Map<string, Seat> {
           seatRow: tileRow,
           facingDir,
           assigned: false,
+          isLounge: !hasAdjacentDesk,
         });
         seatCount++;
       }

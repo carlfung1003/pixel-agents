@@ -57,6 +57,10 @@ export interface AgentState {
   leadAgentId?: number;
   /** True when lead spawns teammates via tmux (run_in_background Agent calls) */
   teamUsesTmux?: boolean;
+  /** Display name set via Claude `/rename` slash command. Updated whenever a new
+   *  `system + subtype=local_command` record with `<command-name>/rename</command-name>`
+   *  is observed in the JSONL transcript. */
+  sessionName?: string;
 }
 
 export interface PersistedAgent {
@@ -77,4 +81,6 @@ export interface PersistedAgent {
   isTeamLead?: boolean;
   leadAgentId?: number;
   teamUsesTmux?: boolean;
+  /** Display name set via Claude `/rename` slash command. */
+  sessionName?: string;
 }

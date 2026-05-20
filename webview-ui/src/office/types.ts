@@ -54,6 +54,10 @@ export interface Seat {
   /** Direction character faces when sitting (toward adjacent desk) */
   facingDir: Direction;
   assigned: boolean;
+  /** True when this chair is NOT adjacent to any desk — i.e. a lounge seat.
+   *  Used to route idle characters away from their workstations so the office
+   *  visually communicates who's actively working vs. on a break. */
+  isLounge: boolean;
 }
 
 export interface FurnitureInstance {
@@ -162,6 +166,10 @@ export interface Character {
   isActive: boolean;
   /** Assigned seat uid, or null if no seat */
   seatId: string | null;
+  /** Lounge seat assigned while idle. When set, the idle FSM treats this as the
+   *  "rest" destination instead of the workstation (seatId). Released when the
+   *  character becomes active again. */
+  restSeatId: string | null;
   /** Active speech bubble type, or null if none showing */
   bubbleType: 'permission' | 'waiting' | null;
   /** Countdown timer for bubble (waiting: 2→0, permission: unused) */
@@ -180,6 +188,8 @@ export interface Character {
   matrixEffectSeeds: number[];
   /** Workspace folder name (only set for multi-root workspaces) */
   folderName?: string;
+  /** Display name set via Claude `/rename` slash command (preferred over folderName when present) */
+  sessionName?: string;
 
   // -- Agent Teams --
   /** Team name this agent belongs to */

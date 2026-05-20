@@ -33,6 +33,8 @@ interface ToolOverlayProps {
   panRef: React.RefObject<{ x: number; y: number }>;
   onCloseAgent: (id: number) => void;
   alwaysShowOverlay: boolean;
+  onRunAgent?: (id: number, sessionName?: string) => void;
+  externalAgents?: Record<number, boolean>;
 }
 
 /** Derive a short human-readable activity string from tools/status */
@@ -76,6 +78,8 @@ export function ToolOverlay({
   panRef,
   onCloseAgent,
   alwaysShowOverlay,
+  onRunAgent,
+  externalAgents,
 }: ToolOverlayProps) {
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -157,7 +161,7 @@ export function ToolOverlay({
         const teamRoleLabel = ch.isTeamLead ? 'LEAD' : ch.agentName || null;
         const totalTokens = ch.inputTokens + ch.outputTokens;
         const tokenRatio = totalTokens / MAX_CONTEXT_TOKENS;
-        const hasExtraLines = !!(ch.folderName || teamRoleLabel);
+        const hasExtraLines = !!(ch.folderName || ch.sessionName || teamRoleLabel);
 
         return (
           <div
@@ -179,6 +183,14 @@ export function ToolOverlay({
                 />
               )}
               <div className="flex flex-col gap-0 overflow-hidden">
+                {ch.sessionName && (
+                  <span
+                    className="overflow-hidden text-ellipsis block leading-none"
+                    style={{ fontSize: '20px', fontWeight: 'bold' }}
+                  >
+                    {ch.sessionName}
+                  </span>
+                )}
                 {teamRoleLabel && (
                   <span
                     className="overflow-hidden text-ellipsis block leading-none"
@@ -206,6 +218,24 @@ export function ToolOverlay({
                   </span>
                 )}
               </div>
+              {isSelected && !isSub && onRunAgent && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRunAgent(id, ch.sessionName);
+                  }}
+                  title={
+                    externalAgents?.[id]
+                      ? 'Dispatch — resumes this external session via `claude --resume -p`'
+                      : 'Dispatch a subagent to this session'
+                  }
+                  className="ml-2 shrink-0 leading-none"
+                >
+                  ▶
+                </Button>
+              )}
               {isSelected && !isSub && (
                 <Button
                   variant="ghost"

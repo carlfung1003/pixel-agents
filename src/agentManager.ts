@@ -19,6 +19,40 @@ import { migrateAndLoadLayout } from './layoutPersistence.js';
 import { cancelPermissionTimer, cancelWaitingTimer } from './timerManager.js';
 import type { AgentState, PersistedAgent } from './types.js';
 
+/** Scan a JSONL file end-to-end for `/rename` events and return the latest name (or undefined).
+ *  Used on agent adoption/restore so pre-existing renames are picked up without replaying the whole transcript. */
+export function extractSessionNameFromFile(filePath: string): string | undefined {
+  let latestName: string | undefined;
+  try {
+    const content = fs.readFileSync(filePath, 'utf-8');
+    for (const line of content.split('\n')) {
+      if (!line || line.indexOf('/rename') === -1) continue;
+      try {
+        const rec = JSON.parse(line) as Record<string, unknown>;
+        if (
+          rec.type === 'system' &&
+          rec.subtype === 'local_command' &&
+          typeof rec.content === 'string' &&
+          (rec.content as string).includes('<command-name>/rename</command-name>')
+        ) {
+          const m = (rec.content as string).match(/<command-args>([\s\S]*?)<\/command-args>/);
+          if (m && m[1].trim()) latestName = m[1].trim();
+        }
+      } catch {
+        /* skip malformed lines */
+      }
+    }
+  } catch {
+    /* file unreadable; return undefined */
+  }
+  return latestName;
+}
+
+/** Single-quote-escape a string for safe inclusion in a shell command. */
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
 export function getProjectDirPath(cwd?: string): string {
   // Fall back to home directory when no workspace folder is open.
   // This is the common case on Linux/macOS when VS Code is launched without a folder
@@ -76,12 +110,23 @@ export async function launchNewTerminal(
   persistAgents: () => void,
   folderPath?: string,
   bypassPermissions?: boolean,
+  initialPrompt?: string,
+  resumeSessionId?: string,
+  resumeProjectDir?: string,
 ): Promise<void> {
   const folders = vscode.workspace.workspaceFolders;
-  // Use home directory as fallback cwd when no workspace is open (common on Linux/macOS).
-  // This ensures the terminal starts in a predictable location that matches the project
-  // dir hash Claude Code will use for JSONL transcript files.
-  const cwd = folderPath || folders?.[0]?.uri.fsPath || os.homedir();
+  // For resume mode, derive cwd from the project dir slug so Claude finds the same
+  // ~/.claude/projects/{slug}/ directory and appends to the existing JSONL.
+  let cwd: string;
+  if (resumeSessionId && resumeProjectDir) {
+    const slug = path.basename(resumeProjectDir).replace(/^-+/, '');
+    const guessedCwd = '/' + slug.replace(/-/g, '/');
+    cwd = fs.existsSync(guessedCwd)
+      ? guessedCwd
+      : folderPath || folders?.[0]?.uri.fsPath || os.homedir();
+  } else {
+    cwd = folderPath || folders?.[0]?.uri.fsPath || os.homedir();
+  }
   const isMultiRoot = !!(folders && folders.length > 1);
   const idx = nextTerminalIndexRef.current++;
   const terminal = vscode.window.createTerminal({
@@ -90,13 +135,24 @@ export async function launchNewTerminal(
   });
   terminal.show();
 
-  const sessionId = crypto.randomUUID();
-  const claudeCmd = bypassPermissions
-    ? `claude --session-id ${sessionId} --dangerously-skip-permissions`
-    : `claude --session-id ${sessionId}`;
+  const sessionId = resumeSessionId || crypto.randomUUID();
+  let baseCmd: string;
+  if (resumeSessionId) {
+    baseCmd = bypassPermissions
+      ? `claude --resume ${resumeSessionId} --dangerously-skip-permissions`
+      : `claude --resume ${resumeSessionId}`;
+  } else {
+    baseCmd = bypassPermissions
+      ? `claude --session-id ${sessionId} --dangerously-skip-permissions`
+      : `claude --session-id ${sessionId}`;
+  }
+  // If we have an initialPrompt, pass it as a positional arg so Claude receives it
+  // as the first message — no race with the readline boot. Single-quote-escape any
+  // single quotes in the prompt to keep it shell-safe.
+  const claudeCmd = initialPrompt ? `${baseCmd} ${shellQuote(initialPrompt)}` : baseCmd;
   terminal.sendText(claudeCmd);
 
-  const projectDir = getProjectDirPath(cwd);
+  const projectDir = resumeProjectDir || getProjectDirPath(cwd);
 
   // Pre-register expected JSONL file so project scan won't treat it as a /clear file
   const expectedFile = path.join(projectDir, `${sessionId}.jsonl`);
@@ -104,7 +160,28 @@ export async function launchNewTerminal(
 
   // Create agent immediately (before JSONL file exists)
   const id = nextAgentIdRef.current++;
-  const folderName = isMultiRoot && cwd ? path.basename(cwd) : undefined;
+  // For resumed sessions, use the project-dir-derived folder name (matches what
+  // external adoption shows). Otherwise only set in multi-root workspaces.
+  let folderName: string | undefined;
+  if (resumeSessionId) {
+    const slug = path.basename(projectDir).replace(/^-+/, '').split('-');
+    folderName = slug[slug.length - 1];
+  } else if (isMultiRoot && cwd) {
+    folderName = path.basename(cwd);
+  }
+  // For resumed sessions, jump file offset past existing content so we only watch new lines.
+  // Also pre-load sessionName from any historical /rename in the file.
+  let fileOffset = 0;
+  let sessionName: string | undefined;
+  if (resumeSessionId) {
+    try {
+      const stat = fs.statSync(expectedFile);
+      fileOffset = stat.size;
+    } catch {
+      /* file may not exist if session was started recently */
+    }
+    sessionName = extractSessionNameFromFile(expectedFile);
+  }
   const agent: AgentState = {
     id,
     sessionId,
@@ -112,7 +189,7 @@ export async function launchNewTerminal(
     isExternal: false,
     projectDir,
     jsonlFile: expectedFile,
-    fileOffset: 0,
+    fileOffset,
     lineBuffer: '',
     activeToolIds: new Set(),
     activeToolStatuses: new Map(),
@@ -127,6 +204,7 @@ export async function launchNewTerminal(
     linesProcessed: 0,
     seenUnknownRecordTypes: new Set(),
     folderName,
+    sessionName,
     hookDelivered: false,
     inputTokens: 0,
     outputTokens: 0,
@@ -135,8 +213,10 @@ export async function launchNewTerminal(
   agents.set(id, agent);
   activeAgentIdRef.current = id;
   persistAgents();
-  console.log(`[Pixel Agents] Terminal: Agent ${id} - created for terminal ${terminal.name}`);
-  webview?.postMessage({ type: 'agentCreated', id, folderName });
+  console.log(
+    `[Pixel Agents] Terminal: Agent ${id} - created for terminal ${terminal.name}${resumeSessionId ? ` (resumed session ${resumeSessionId})` : ''}`,
+  );
+  webview?.postMessage({ type: 'agentCreated', id, folderName, sessionName });
 
   ensureProjectScan(
     projectDir,
@@ -177,6 +257,8 @@ export async function launchNewTerminal(
           webview,
         );
         readNewLines(id, agents, waitingTimers, permissionTimers, webview);
+        // initialPrompt is already passed to Claude via the CLI invocation above
+        // (see shellQuote); no post-boot sendText needed.
       } else if (pollCount === 10) {
         // After 10s of polling, warn with path details to help diagnose path encoding mismatches
         const dirExists = fs.existsSync(projectDir);
@@ -299,6 +381,7 @@ export function persistAgents(
       isTeamLead: agent.isTeamLead,
       leadAgentId: agent.leadAgentId,
       teamUsesTmux: agent.teamUsesTmux,
+      sessionName: agent.sessionName,
     });
   }
   context.workspaceState.update(WORKSPACE_KEY_AGENTS, persisted);
@@ -382,6 +465,7 @@ export function restoreAgents(
       isTeamLead: p.isTeamLead,
       leadAgentId: p.leadAgentId,
       teamUsesTmux: p.teamUsesTmux,
+      sessionName: p.sessionName ?? extractSessionNameFromFile(p.jsonlFile),
     };
 
     agents.set(p.id, agent);
@@ -531,12 +615,16 @@ export function sendExistingAgents(
     Record<string, { palette?: number; seatId?: string }>
   >(WORKSPACE_KEY_AGENT_SEATS, {});
 
-  // Include folderName and isExternal per agent
+  // Include folderName, sessionName, and isExternal per agent
   const folderNames: Record<number, string> = {};
+  const sessionNames: Record<number, string> = {};
   const externalAgents: Record<number, boolean> = {};
   for (const [id, agent] of agents) {
     if (agent.folderName) {
       folderNames[id] = agent.folderName;
+    }
+    if (agent.sessionName) {
+      sessionNames[id] = agent.sessionName;
     }
     if (agent.isExternal) {
       externalAgents[id] = true;
@@ -551,6 +639,7 @@ export function sendExistingAgents(
     agents: agentIds,
     agentMeta,
     folderNames,
+    sessionNames,
     externalAgents,
   });
   // Note: sendCurrentAgentStatuses is called separately AFTER layoutLoaded

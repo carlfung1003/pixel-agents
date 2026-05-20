@@ -66,6 +66,28 @@ interface ExtensionMessageState {
   hooksEnabled: boolean;
   setHooksEnabled: (v: boolean) => void;
   hooksInfoShown: boolean;
+  subagentCatalog: Array<{
+    name: string;
+    category: string;
+    trigger: string;
+    summary: string;
+    frequency: string;
+  }>;
+  externalAgents: Record<number, boolean>;
+  dispatchToast: { ok: boolean; text: string } | null;
+  clearDispatchToast: () => void;
+  showDispatchToast: (text: string, ok?: boolean) => void;
+  recentSessions: Array<{
+    sessionId: string;
+    projectDir: string;
+    jsonlFile: string;
+    folderName: string;
+    sessionName?: string;
+    lastUserPreview?: string;
+    sizeKb: number;
+    mtimeMs: number;
+    isAttached?: boolean;
+  }>;
 }
 
 function saveAgentSeats(os: OfficeState): void {
@@ -97,6 +119,33 @@ export function useExtensionMessages(
   >();
   const [workspaceFolders, setWorkspaceFolders] = useState<WorkspaceFolder[]>([]);
   const [externalAssetDirectories, setExternalAssetDirectories] = useState<string[]>([]);
+  const [subagentCatalog, setSubagentCatalog] = useState<
+    Array<{
+      name: string;
+      category: string;
+      trigger: string;
+      summary: string;
+      frequency: string;
+    }>
+  >([]);
+  const [externalAgents, setExternalAgents] = useState<Record<number, boolean>>({});
+  const [dispatchToast, setDispatchToast] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [recentSessions, setRecentSessions] = useState<
+    Array<{
+      sessionId: string;
+      projectDir: string;
+      jsonlFile: string;
+      folderName: string;
+      sessionName?: string;
+      lastUserPreview?: string;
+      sizeKb: number;
+      mtimeMs: number;
+      isAttached?: boolean;
+    }>
+  >([]);
   const [lastSeenVersion, setLastSeenVersion] = useState('');
   const [extensionVersion, setExtensionVersion] = useState('');
   const [watchAllSessions, setWatchAllSessions] = useState(false);
@@ -115,6 +164,7 @@ export function useExtensionMessages(
       hueShift?: number;
       seatId?: string;
       folderName?: string;
+      sessionName?: string;
     }> = [];
 
     const handler = (e: MessageEvent) => {
@@ -138,7 +188,7 @@ export function useExtensionMessages(
         }
         // Add buffered agents now that layout (and seats) are correct
         for (const p of pendingAgents) {
-          os.addAgent(p.id, p.palette, p.hueShift, p.seatId, true, p.folderName);
+          os.addAgent(p.id, p.palette, p.hueShift, p.seatId, true, p.folderName, p.sessionName);
         }
         pendingAgents = [];
         layoutReadyRef.current = true;
@@ -152,6 +202,11 @@ export function useExtensionMessages(
       } else if (msg.type === 'agentCreated') {
         const id = msg.id as number;
         const folderName = msg.folderName as string | undefined;
+        const sessionName = msg.sessionName as string | undefined;
+        const isExternal = !!msg.isExternal;
+        setExternalAgents((prev) =>
+          prev[id] === isExternal ? prev : { ...prev, [id]: isExternal },
+        );
         const isTeammate = msg.isTeammate as boolean | undefined;
         const teammateName = msg.teammateName as string | undefined;
         const teammateParentId = msg.parentAgentId as number | undefined;
@@ -176,7 +231,7 @@ export function useExtensionMessages(
             ch.agentName = teammateName;
           }
         } else {
-          os.addAgent(id, undefined, undefined, undefined, undefined, folderName);
+          os.addAgent(id, undefined, undefined, undefined, undefined, folderName, sessionName);
         }
         saveAgentSeats(os);
       } else if (msg.type === 'agentClosed') {
@@ -212,6 +267,9 @@ export function useExtensionMessages(
           { palette?: number; hueShift?: number; seatId?: string }
         >;
         const folderNames = (msg.folderNames || {}) as Record<number, string>;
+        const sessionNames = (msg.sessionNames || {}) as Record<number, string>;
+        const incomingExternal = (msg.externalAgents || {}) as Record<number, boolean>;
+        setExternalAgents((prev) => ({ ...prev, ...incomingExternal }));
         // Buffer agents — they'll be added in layoutLoaded after seats are built
         for (const id of incoming) {
           const m = meta[id];
@@ -221,6 +279,7 @@ export function useExtensionMessages(
             hueShift: m?.hueShift,
             seatId: m?.seatId,
             folderName: folderNames[id],
+            sessionName: sessionNames[id],
           });
         }
         setAgents((prev) => {
@@ -315,6 +374,10 @@ export function useExtensionMessages(
         }
         os.setAgentTool(id, null);
         os.clearPermissionBubble(id);
+      } else if (msg.type === 'agentRename') {
+        const id = msg.id as number;
+        const name = msg.name as string;
+        os.setSessionName(id, name);
       } else if (msg.type === 'agentSelected') {
         const id = msg.id as number;
         setSelectedAgent(id);
@@ -506,6 +569,42 @@ export function useExtensionMessages(
       } else if (msg.type === 'agentTokenUsage') {
         const id = msg.id as number;
         os.setAgentTokens(id, msg.inputTokens as number, msg.outputTokens as number);
+      } else if (msg.type === 'subagentCatalog') {
+        if (Array.isArray(msg.agents)) {
+          setSubagentCatalog(
+            msg.agents as Array<{
+              name: string;
+              category: string;
+              trigger: string;
+              summary: string;
+              frequency: string;
+            }>,
+          );
+        }
+      } else if (msg.type === 'sessionList') {
+        if (Array.isArray(msg.sessions)) {
+          setRecentSessions(
+            msg.sessions as Array<{
+              sessionId: string;
+              projectDir: string;
+              jsonlFile: string;
+              folderName: string;
+              sessionName?: string;
+              lastUserPreview?: string;
+              sizeKb: number;
+              mtimeMs: number;
+              isAttached?: boolean;
+            }>,
+          );
+        }
+      } else if (msg.type === 'dispatchResult') {
+        const ok = !!msg.ok;
+        const text = ok
+          ? `Sent: ${msg.trigger as string}`
+          : `Dispatch failed: ${msg.reason as string}`;
+        setDispatchToast({ ok, text });
+        // Auto-clear after 4 seconds
+        setTimeout(() => setDispatchToast((cur) => (cur && cur.text === text ? null : cur)), 4000);
       }
     };
     window.addEventListener('message', handler);
@@ -534,5 +633,14 @@ export function useExtensionMessages(
     hooksEnabled,
     setHooksEnabled,
     hooksInfoShown,
+    subagentCatalog,
+    externalAgents,
+    dispatchToast,
+    clearDispatchToast: () => setDispatchToast(null),
+    showDispatchToast: (text: string, ok: boolean = false) => {
+      setDispatchToast({ ok, text });
+      setTimeout(() => setDispatchToast((cur) => (cur && cur.text === text ? null : cur)), 5000);
+    },
+    recentSessions,
   };
 }

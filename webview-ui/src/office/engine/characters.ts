@@ -76,6 +76,7 @@ export function createCharacter(
     wanderLimit: randomInt(WANDER_MOVES_BEFORE_REST_MIN, WANDER_MOVES_BEFORE_REST_MAX),
     isActive: true,
     seatId,
+    restSeatId: null,
     bubbleType: null,
     bubbleTimer: 0,
     seatTimer: 0,
@@ -164,9 +165,12 @@ export function updateCharacter(
       // Countdown wander timer
       ch.wanderTimer -= dt;
       if (ch.wanderTimer <= 0) {
+        // Idle characters prefer the lounge seat (restSeatId) over their workstation
+        // (seatId) when picking somewhere to rest — visually separates working from idle.
+        const restTarget = ch.restSeatId || ch.seatId;
         // Check if we've wandered enough — return to seat for a rest
-        if (ch.wanderCount >= ch.wanderLimit && ch.seatId) {
-          const seat = seats.get(ch.seatId);
+        if (ch.wanderCount >= ch.wanderLimit && restTarget) {
+          const seat = seats.get(restTarget);
           if (seat) {
             const path = findPath(
               ch.tileCol,
@@ -237,9 +241,11 @@ export function updateCharacter(
             }
           }
         } else {
-          // Check if arrived at assigned seat — sit down for a rest before wandering again
-          if (ch.seatId) {
-            const seat = seats.get(ch.seatId);
+          // Check if arrived at assigned rest seat (lounge if assigned, else workstation)
+          // — sit down for a rest before wandering again.
+          const restTarget = ch.restSeatId || ch.seatId;
+          if (restTarget) {
+            const seat = seats.get(restTarget);
             if (seat && ch.tileCol === seat.seatCol && ch.tileRow === seat.seatRow) {
               ch.state = CharacterState.TYPE;
               ch.dir = seat.facingDir;

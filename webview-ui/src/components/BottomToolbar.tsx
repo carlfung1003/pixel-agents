@@ -8,19 +8,27 @@ import { Dropdown, DropdownItem } from './ui/Dropdown.js';
 interface BottomToolbarProps {
   isEditMode: boolean;
   onOpenClaude: () => void;
+  onOpenRunAgent: () => void;
+  onOpenResume: () => void;
   onToggleEditMode: () => void;
   isSettingsOpen: boolean;
   onToggleSettings: () => void;
   workspaceFolders: WorkspaceFolder[];
+  runAgentDisabled?: boolean;
+  resumeDisabled?: boolean;
 }
 
 export function BottomToolbar({
   isEditMode,
   onOpenClaude,
+  onOpenRunAgent,
+  onOpenResume,
   onToggleEditMode,
   isSettingsOpen,
   onToggleSettings,
   workspaceFolders,
+  runAgentDisabled,
+  resumeDisabled,
 }: BottomToolbarProps) {
   const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
   const [isBypassMenuOpen, setIsBypassMenuOpen] = useState(false);
@@ -116,6 +124,30 @@ export function BottomToolbar({
           ))}
         </Dropdown>
       </div>
+      <Button
+        variant="default"
+        onClick={onOpenRunAgent}
+        title={
+          runAgentDisabled
+            ? 'No subagents in catalog (~/.claude/agents-catalog/agents.json missing or empty)'
+            : 'Spawn a new agent character pre-loaded with a specific subagent'
+        }
+        disabled={runAgentDisabled}
+      >
+        Run Agent…
+      </Button>
+      <Button
+        variant="default"
+        onClick={onOpenResume}
+        title={
+          resumeDisabled
+            ? 'No recent sessions found in ~/.claude/projects/'
+            : 'Resume a previous Claude Code session as a new character'
+        }
+        disabled={resumeDisabled}
+      >
+        Resume…
+      </Button>
       <Button
         variant={isEditMode ? 'active' : 'default'}
         onClick={onToggleEditMode}

@@ -29,15 +29,17 @@ import {
   CLEAR_IDLE_THRESHOLD_MS,
   DISMISSED_COOLDOWN_MS,
   EXTERNAL_ACTIVE_THRESHOLD_MS,
+  EXTERNAL_CLEANUP_INTERVAL_MS,
   EXTERNAL_SCAN_INTERVAL_MS,
   EXTERNAL_STALE_CHECK_INTERVAL_MS,
+  EXTERNAL_STALE_MTIME_MS,
   FILE_WATCHER_POLL_INTERVAL_MS,
   GLOBAL_SCAN_ACTIVE_MAX_AGE_MS,
   GLOBAL_SCAN_ACTIVE_MIN_SIZE,
   PROJECT_SCAN_INTERVAL_MS,
 } from '../server/src/constants.js';
 import type { TeamProvider } from '../server/src/teamProvider.js';
-import { removeAgent } from './agentManager.js';
+import { extractSessionNameFromFile, removeAgent } from './agentManager.js';
 import { TERMINAL_NAME_PREFIX } from './constants.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
@@ -46,8 +48,9 @@ import type { AgentState } from './types.js';
 /** Files explicitly dismissed by the user (closed via X). Temporarily blocked from re-adoption. */
 export const dismissedJsonlFiles = new Map<string, number>(); // path → dismissal timestamp
 
-/** Files permanently dismissed by /clear reassignment. Never re-adopted in this session. */
-const clearDismissedFiles = new Set<string>();
+/** Files permanently dismissed: /clear reassignments AND user-closed terminals.
+ *  Never re-adopted in the current ext-host lifetime (resets on reload). */
+export const clearDismissedFiles = new Set<string>();
 
 /** Mtime at seeding time. If mtime changes later, file was resumed (--resume). */
 export const seededMtimes = new Map<string, number>();
@@ -962,6 +965,7 @@ function adoptExternalSession(
     folderName,
     inputTokens: 0,
     outputTokens: 0,
+    sessionName: extractSessionNameFromFile(jsonlFile),
   };
 
   agents.set(id, agent);
@@ -969,7 +973,13 @@ function adoptExternalSession(
 
   // Log is emitted by the caller (adoptExternalSessionFromHook or scanExternalDir)
   // to use the correct prefix (Hook: vs Watcher:).
-  webview?.postMessage({ type: 'agentCreated', id, isExternal: true, folderName });
+  webview?.postMessage({
+    type: 'agentCreated',
+    id,
+    isExternal: true,
+    folderName,
+    sessionName: agent.sessionName,
+  });
 
   startFileWatching(
     id,
@@ -1218,6 +1228,13 @@ function scanGlobalProjectDirs(
 
     for (const file of files) {
       if (knownJsonlFiles.has(file)) continue;
+      // Respect explicit dismissals: when the user closed a Cursor terminal, the
+      // close handler added the JSONL to dismissedJsonlFiles. Without this gate the
+      // global scanner would re-adopt the file as an external character ~3 s later.
+      if (clearDismissedFiles.has(file)) continue;
+      const dismissedAt = dismissedJsonlFiles.get(file);
+      if (dismissedAt && now - dismissedAt < DISMISSED_COOLDOWN_MS) continue;
+      if (dismissedAt) dismissedJsonlFiles.delete(file); // expired, clean up
       let tracked = false;
       for (const agent of agents.values()) {
         if (agent.jsonlFile === file) {
@@ -1255,6 +1272,91 @@ function scanGlobalProjectDirs(
       );
     }
   }
+}
+
+/**
+ * One-shot sweep: adopt any recently-active JSONL files anywhere in
+ * ~/.claude/projects/ that aren't already tracked by an agent. Used when the
+ * user toggles "Watch All Sessions" ON so pre-existing running sessions show
+ * up immediately. Bypasses the seededMtimes guard (which intentionally skips
+ * files known at boot) — this guard is what hides Carl's running sessions.
+ */
+export function forceAdoptActiveSessions(
+  knownJsonlFiles: Set<string>,
+  nextAgentIdRef: { current: number },
+  agents: Map<number, AgentState>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+  activeWindowMs: number = 10 * 60 * 1000,
+): number {
+  const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
+  let dirs: fs.Dirent[];
+  try {
+    dirs = fs.readdirSync(projectsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+  } catch {
+    return 0;
+  }
+  const now = Date.now();
+  const trackedFiles = new Set<string>();
+  for (const a of agents.values()) trackedFiles.add(path.resolve(a.jsonlFile));
+
+  let adopted = 0;
+  for (const dir of dirs) {
+    const dirPath = path.join(projectsRoot, dir.name);
+    let files: string[];
+    try {
+      files = fs
+        .readdirSync(dirPath)
+        .filter((f) => f.endsWith('.jsonl'))
+        .map((f) => path.join(dirPath, f));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (trackedFiles.has(path.resolve(file))) continue;
+      if (clearDismissedFiles.has(file)) continue;
+      // Same dismissal-cooldown gate as scanGlobalProjectDirs — prevent re-adopting
+      // a session the user just closed in Cursor.
+      const dismissedAt = dismissedJsonlFiles.get(file);
+      if (dismissedAt && now - dismissedAt < DISMISSED_COOLDOWN_MS) continue;
+      if (dismissedAt) dismissedJsonlFiles.delete(file);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      if (now - stat.mtimeMs > activeWindowMs) continue;
+
+      // Bypass seededMtimes/knownJsonlFiles — user explicitly asked for these
+      seededMtimes.delete(file);
+      knownJsonlFiles.add(file);
+
+      const folderName = folderNameFromProjectDir(dir.name);
+      console.log(
+        `[Pixel Agents] forceAdoptActiveSessions: adopting ${path.basename(file)} (${folderName})`,
+      );
+      adoptExternalSession(
+        file,
+        dirPath,
+        nextAgentIdRef,
+        agents,
+        fileWatchers,
+        pollingTimers,
+        waitingTimers,
+        permissionTimers,
+        webview,
+        persistAgents,
+        folderName,
+      );
+      adopted++;
+    }
+  }
+  return adopted;
 }
 
 /**
@@ -1313,6 +1415,97 @@ export function startStaleExternalAgentCheck(
       webview?.postMessage({ type: 'agentClosed', id });
     }
   }, EXTERNAL_STALE_CHECK_INTERVAL_MS);
+}
+
+/**
+ * Carl's fork: stale external agent cleaner that runs regardless of hook mode.
+ *
+ * Upstream `startStaleExternalAgentCheck` (a) skips entirely when hooks are
+ * enabled, relying on SessionEnd, and (b) only removes agents whose JSONL has
+ * been deleted from disk. That leaves zombie mascots when SessionEnd delivery
+ * is missed (Cursor restart, machine sleep, ungraceful terminal close) or when
+ * a session simply went idle hours ago with its JSONL still on disk.
+ *
+ * This cleaner evicts external agents whose JSONL mtime is older than
+ * `staleThresholdMs` (default `EXTERNAL_STALE_MTIME_MS`, 2h). Posting
+ * `agentClosed` to the webview cascades to subagent character cleanup
+ * (useExtensionMessages.ts → removeAllSubagents). Returns the count removed.
+ */
+export function cleanupStaleExternalAgents(
+  agents: Map<number, AgentState>,
+  knownJsonlFiles: Set<string>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+  staleThresholdMs: number = EXTERNAL_STALE_MTIME_MS,
+): number {
+  const now = Date.now();
+  const toRemove: number[] = [];
+
+  for (const [id, agent] of agents) {
+    if (!agent.isExternal) continue;
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(agent.jsonlFile).mtimeMs;
+    } catch {
+      // File missing — defer to upstream stale check
+      continue;
+    }
+    if (now - mtimeMs > staleThresholdMs) {
+      toRemove.push(id);
+    }
+  }
+
+  for (const id of toRemove) {
+    const agent = agents.get(id);
+    if (agent) knownJsonlFiles.delete(agent.jsonlFile);
+    console.log(
+      `[Pixel Agents] cleanupStaleExternalAgents: evicting agent ${id} (mtime > ${Math.round(staleThresholdMs / 60000)}m)`,
+    );
+    removeAgent(
+      id,
+      agents,
+      fileWatchers,
+      pollingTimers,
+      waitingTimers,
+      permissionTimers,
+      jsonlPollTimers,
+      persistAgents,
+    );
+    webview?.postMessage({ type: 'agentClosed', id });
+  }
+  return toRemove.length;
+}
+
+/** Periodic wrapper around cleanupStaleExternalAgents. */
+export function startStaleExternalCleanup(
+  agents: Map<number, AgentState>,
+  knownJsonlFiles: Set<string>,
+  fileWatchers: Map<number, fs.FSWatcher>,
+  pollingTimers: Map<number, ReturnType<typeof setInterval>>,
+  waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
+  permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
+  webview: vscode.Webview | undefined,
+  persistAgents: () => void,
+): ReturnType<typeof setInterval> {
+  return setInterval(() => {
+    cleanupStaleExternalAgents(
+      agents,
+      knownJsonlFiles,
+      fileWatchers,
+      pollingTimers,
+      waitingTimers,
+      permissionTimers,
+      jsonlPollTimers,
+      webview,
+      persistAgents,
+    );
+  }, EXTERNAL_CLEANUP_INTERVAL_MS);
 }
 
 export function reassignAgentToFile(

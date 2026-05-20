@@ -267,6 +267,7 @@ export class OfficeState {
     preferredSeatId?: string,
     skipSpawnEffect?: boolean,
     folderName?: string,
+    sessionName?: string,
   ): void {
     if (this.characters.has(id)) return;
 
@@ -314,12 +315,20 @@ export class OfficeState {
     if (folderName) {
       ch.folderName = folderName;
     }
+    if (sessionName) {
+      ch.sessionName = sessionName;
+    }
     if (!skipSpawnEffect) {
       ch.matrixEffect = 'spawn';
       ch.matrixEffectTimer = 0;
       ch.matrixEffectSeeds = matrixEffectSeeds();
     }
     this.characters.set(id, ch);
+  }
+
+  setSessionName(id: number, name: string): void {
+    const ch = this.characters.get(id);
+    if (ch) ch.sessionName = name;
   }
 
   removeAgent(id: number): void {
@@ -330,6 +339,10 @@ export class OfficeState {
     if (ch.seatId) {
       const seat = this.seats.get(ch.seatId);
       if (seat) seat.assigned = false;
+    }
+    if (ch.restSeatId) {
+      const restSeat = this.seats.get(ch.restSeatId);
+      if (restSeat && restSeat.isLounge) restSeat.assigned = false;
     }
     if (this.selectedAgentId === id) this.selectedAgentId = null;
     if (this.cameraFollowId === id) this.cameraFollowId = null;
@@ -560,17 +573,45 @@ export class OfficeState {
 
   setAgentActive(id: number, active: boolean): void {
     const ch = this.characters.get(id);
-    if (ch) {
-      ch.isActive = active;
-      if (!active) {
-        // Sentinel -1: signals turn just ended, skip next seat rest timer.
-        // Prevents the WALK handler from setting a 2-4 min rest on arrival.
-        ch.seatTimer = -1;
-        ch.path = [];
-        ch.moveProgress = 0;
+    if (!ch) return;
+    const wasActive = ch.isActive;
+    ch.isActive = active;
+    if (!active) {
+      // Sentinel -1: signals turn just ended, skip next seat rest timer.
+      // Prevents the WALK handler from setting a 2-4 min rest on arrival.
+      ch.seatTimer = -1;
+      ch.path = [];
+      ch.moveProgress = 0;
+      // Assign a lounge seat so the idle FSM routes here instead of back to the desk.
+      // Falls back to workstation when no lounge seats are free.
+      if (wasActive && !ch.restSeatId) {
+        const loungeId = this.findFreeLoungeSeat();
+        if (loungeId) {
+          this.seats.get(loungeId)!.assigned = true;
+          ch.restSeatId = loungeId;
+        }
       }
-      this.rebuildFurnitureInstances();
+    } else if (wasActive !== active) {
+      // Becoming active again — release the lounge seat so other idle chars can claim it.
+      if (ch.restSeatId) {
+        const restSeat = this.seats.get(ch.restSeatId);
+        if (restSeat && restSeat.isLounge) restSeat.assigned = false;
+        ch.restSeatId = null;
+      }
     }
+    this.rebuildFurnitureInstances();
+  }
+
+  /** Pick a free lounge seat (chair not adjacent to a desk). */
+  private findFreeLoungeSeat(): string | null {
+    const candidates: string[] = [];
+    for (const [uid, seat] of this.seats) {
+      if (seat.assigned) continue;
+      if (!seat.isLounge) continue;
+      candidates.push(uid);
+    }
+    if (candidates.length === 0) return null;
+    return candidates[Math.floor(Math.random() * candidates.length)];
   }
 
   /** Rebuild furniture instances with auto-state applied (active agents turn electronics ON) */
@@ -718,6 +759,32 @@ export class OfficeState {
     const newFrame = Math.floor(this.furnitureAnimTimer / FURNITURE_ANIM_INTERVAL_SEC);
     if (newFrame !== prevFrame) {
       this.rebuildFurnitureInstances();
+    }
+
+    // Lazy lounge-seat assignment: any inactive character without a restSeatId
+    // gets one if a lounge seat is free. Catches characters that were already
+    // idle when the new build loaded (the setAgentActive(false) edge never
+    // fired for them) AND characters whose lounge slot was unavailable before.
+    //
+    // We also yank them out of the wander loop: if they're still sitting at the
+    // desk (TYPE state), clear seatTimer + flip to IDLE so the next tick paths
+    // straight to the lounge instead of wandering 3-6 random tiles first.
+    for (const ch of this.characters.values()) {
+      if (ch.isActive || ch.restSeatId || ch.isSubagent || ch.matrixEffect) continue;
+      const loungeId = this.findFreeLoungeSeat();
+      if (!loungeId) continue;
+      this.seats.get(loungeId)!.assigned = true;
+      ch.restSeatId = loungeId;
+      if (ch.state === CharacterState.TYPE) {
+        // Stand up immediately — bypass the 2-20s wander pause.
+        ch.seatTimer = 0;
+        ch.state = CharacterState.IDLE;
+        ch.frame = 0;
+        ch.frameTimer = 0;
+      }
+      // Skip the wander loop — head straight to lounge on the next IDLE tick.
+      ch.wanderCount = ch.wanderLimit;
+      ch.wanderTimer = 0;
     }
 
     const toDelete: number[] = [];

@@ -352,6 +352,16 @@ export function processTranscriptLine(
           }
         }
       }
+    } else if (record.type === 'system' && record.subtype === 'local_command') {
+      const content = typeof record.content === 'string' ? record.content : '';
+      if (content.includes('<command-name>/rename</command-name>')) {
+        const m = content.match(/<command-args>([\s\S]*?)<\/command-args>/);
+        const name = m ? m[1].trim() : '';
+        if (name && name !== agent.sessionName) {
+          agent.sessionName = name;
+          webview?.postMessage({ type: 'agentRename', id: agentId, name });
+        }
+      }
     } else if (record.type === 'system' && record.subtype === 'turn_duration') {
       cancelWaitingTimer(agentId, waitingTimers);
       cancelPermissionTimer(agentId, permissionTimers);
